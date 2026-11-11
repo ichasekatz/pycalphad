@@ -114,11 +114,13 @@ cpdef np.ndarray lstsq_check_infeasible_multi(double[:, :] A, double[:, :] B):
     cdef int N = A.shape[1]
     cdef int NRHS = B.shape[1]
     cdef int k
-    cdef np.ndarray[np.float64_t, ndim=2, mode='c'] A_np
-    cdef np.ndarray[np.float64_t, ndim=2, mode='c'] X_np
+    cdef np.ndarray[np.float64_t, ndim=2, mode='fortran'] A_np
+    cdef np.ndarray[np.float64_t, ndim=2, mode='fortran'] X_np
 
-    A_np = np.array(A, order='C', dtype=np.float64)
-    X_np = np.array(B, order='C', dtype=np.float64)   # B copied; solutions overwrite first N rows
+    # dgelsd expects column-major (Fortran) storage for both A and B.
+    # construct_equilibrium_system returns Fortran-order; preserve that convention.
+    A_np = np.array(A, order='F', dtype=np.float64)
+    X_np = np.array(B, order='F', dtype=np.float64)   # B copied; solutions overwrite first N rows
 
     lstsq_multi_rhs(&A_np[0, 0], M, N, &X_np[0, 0], NRHS, 1e-16)
 
