@@ -1513,6 +1513,259 @@ cpdef state_variable_second_differential_TT(SystemSpecification spec, SystemStat
         spec.fixed_statevar_indices = orig_fixed_statevar_indices
         spec.free_statevar_indices = orig_free_statevar_indices
 
+cpdef fixed_component_second_differential(SystemSpecification spec, SystemState state,
+                                           int j_global, int k_global):
+    """d²μ/dx_j dx_k at constrained single-phase equilibrium — analytical second-order Jansson.
+
+    Extends fixed_component_differential to the composition-composition mixed second derivative.
+    Unlike state_variable_second_differential_TT, composition does not appear as a phase DOF.
+    The site-fraction curvature (known part) is computed from the formulathird contraction alone:
+      Σ_{b,c} G'''[sv+i, sv+b, sv+c] × δ¹Y_j[b] × δ¹Y_k[c]
+    No additional Lagrange-multiplier correction is needed: for constant-stoichiometry CEF phases
+    (the typical case), G'''_contraction[k] - G'''_contraction[dep] = G'''_composition exactly,
+    so the composition-constraint RHS evaluates to G'''/G″ without any adjustment.
+    The phase-equilibrium row RHS is -G″ (second-order Gibbs-Duhem source), not zero.
+    The formulamole_hess term (second derivative of mole model w.r.t. site fractions) is omitted;
+    it is identically zero for single-sublattice models and negligible for most CEF phases.
+
+    Args:
+        spec: SystemSpecification (single-phase, composition-fixed).
+        state: Converged SystemState at the equilibrium composition.
+        j_global: Global component index for the first composition direction.
+        k_global: Global component index for the second composition direction.
+
+    Returns:
+        (delta2_chemical_potentials, delta2_statevars, delta2_phase_amounts) — same layout
+        as fixed_component_differential but representing d²/dx_j dx_k.
+    """
+    cdef int i, j, b, c, idx, cs_idx, comp_idx
+    cdef int chempot_idx, statevar_idx, fixed_molefrac_cond_idx
+    cdef int row_offset, row_idx, num_phase_dof, _total_dof, _k
+    cdef int num_stable_phases = state.free_stable_compset_indices.shape[0]
+    cdef int num_fixed_phases  = spec.fixed_stable_compset_indices.shape[0]
+    cdef int num_fixed_mole_fraction_conditions = spec.prescribed_mole_fraction_rhs.shape[0]
+    cdef int num_statevars  = spec.num_statevars
+    cdef int num_components = spec.num_components
+    cdef double rhs_val, phase_K_prime_j, phase_K_prime_k, phase_K_second_known
+    cdef double phase_Z_prime_j, phase_Z_prime_k, phase_Z_second_known
+    cdef double K_second_known, Z_second_known, prefactor, x_target, rhs_phase
+    cdef int stable_idx
+    cdef double current_system_amount
+    cdef double[::1] delta_mu_j, delta_mu_k, delta_sv_j, delta_sv_k
+    cdef double[::1] delta_NP_j, delta_NP_k
+    cdef double[::1] delta2_mu     = np.zeros(num_components)
+    cdef double[::1] delta2_sv     = np.zeros(spec.num_statevars)
+    cdef double[::1] delta2_NP     = np.zeros(len(state.compsets))
+    cdef double[::1,:] equilibrium_matrix
+    cdef double[::1] equilibrium_soln
+    cdef list delta_Y_j = []
+    cdef list delta_Y_k = []
+    cdef list known_delta2_Y = []
+    cdef CompsetState csst
+    cdef CompositionSet compset
+
+    # ── Step 1: First-order sensitivities ──────────────────────────────────────
+    delta_mu_j, delta_sv_j, delta_NP_j = fixed_component_differential(spec, state, j_global)
+    delta_mu_k, delta_sv_k, delta_NP_k = fixed_component_differential(spec, state, k_global)
+
+    # ── Step 2: Site-fraction first differentials ───────────────────────────────
+    for idx in range(len(state.compsets)):
+        csst = state.cs_states[idx]
+        dy_j = np.asarray(site_fraction_differential(csst,
+                                                      np.asarray(delta_mu_j),
+                                                      np.asarray(delta_sv_j)))
+        dy_k = np.asarray(site_fraction_differential(csst,
+                                                      np.asarray(delta_mu_k),
+                                                      np.asarray(delta_sv_k)))
+        delta_Y_j.append(dy_j)
+        delta_Y_k.append(dy_k)
+        known_delta2_Y.append(np.zeros(csst.delta_y.shape[0], dtype=np.float64))
+
+    # ── Step 3: Second-order site-fraction curvature (known part) ─────────────
+    for i in range(num_stable_phases):
+        idx = state.free_stable_compset_indices[i]
+        csst = state.cs_states[idx]
+        compset = state.compsets[idx]
+        num_phase_dof = csst.delta_y.shape[0]
+        _total_dof = num_statevars + num_phase_dof
+
+        _third_tensor = np.zeros((_total_dof, _total_dof, _total_dof), dtype=np.float64)
+        compset.phase_record.formulathird(_third_tensor, np.asarray(state.dof[idx]))
+
+        known_vec = np.zeros(num_phase_dof, dtype=np.float64)
+        for b in range(num_phase_dof):
+            for c in range(num_phase_dof):
+                for _k in range(num_phase_dof):
+                    # Term 1: G'''[sv+_k, sv+b, sv+c] × δ¹Y_j[b] × δ¹Y_k[c]
+                    known_vec[_k] += (
+                        _third_tensor[num_statevars + _k, num_statevars + b, num_statevars + c]
+                        * delta_Y_j[idx][b]
+                        * delta_Y_k[idx][c]
+                    )
+
+        # Apply inverse phase matrix: known_delta2_Y = -full_e_matrix @ known_vec
+        for _k in range(num_phase_dof):
+            for j in range(num_phase_dof):
+                known_delta2_Y[idx][_k] -= csst.full_e_matrix[_k, j] * known_vec[j]
+
+    # ── Step 4: Build second-order equilibrium system ──────────────────────────
+    # Get a fresh copy of K (fixed_component_differential overwrites it in-place).
+    # construct_equilibrium_system also fills equilibrium_soln with the first-order
+    # residuals; we zero it and replace with second-order RHS.
+    equilibrium_matrix, equilibrium_soln = construct_equilibrium_system(spec, state, 0)
+    equilibrium_soln[:] = 0.0
+
+    # Phase equilibrium rows: second-order Gibbs-Duhem source.
+    # Differentiating the phase-stability condition G_m − Σ_i μ_i x_i = 0 twice
+    # w.r.t. x_j and x_k gives (at fixed T, P, with δ²x_i = 0):
+    #
+    #   Σ_i x_i δ²μ_i = −Σ_i δμ_j[i] × Σ_b mass_jac[i,b] × δY_k[b]
+    #
+    # Setting this to zero (the previous code) is correct only when the
+    # first-order δμ_j are identically zero — which they are not.  The missing
+    # source term equals −G″(δy_j, δy_k) and is the root cause of the
+    # systematic −1/x_j factor observed in the analytical G‴ output.
+    for stable_idx in range(num_stable_phases):
+        idx = state.free_stable_compset_indices[stable_idx]
+        csst = state.cs_states[idx]
+        num_phase_dof = csst.delta_y.shape[0]
+        rhs_phase = 0.0
+        for comp_idx in range(num_components):
+            for b in range(num_phase_dof):
+                rhs_phase -= (
+                    delta_mu_j[comp_idx]
+                    * csst.mass_jac[comp_idx, num_statevars + b]
+                    * delta_Y_k[idx][b]
+                )
+        equilibrium_soln[stable_idx] = rhs_phase
+    for i in range(num_fixed_phases):
+        idx = spec.fixed_stable_compset_indices[i]
+        csst = state.cs_states[idx]
+        num_phase_dof = csst.delta_y.shape[0]
+        rhs_phase = 0.0
+        for comp_idx in range(num_components):
+            for b in range(num_phase_dof):
+                rhs_phase -= (
+                    delta_mu_j[comp_idx]
+                    * csst.mass_jac[comp_idx, num_statevars + b]
+                    * delta_Y_k[idx][b]
+                )
+        equilibrium_soln[num_stable_phases + i] = rhs_phase
+
+    # ── Step 5: Composition constraint rows ────────────────────────────────────
+    row_offset = num_stable_phases + num_fixed_phases
+    current_system_amount = state.system_amount
+
+    for fixed_molefrac_cond_idx in range(num_fixed_mole_fraction_conditions):
+        rhs_val = 0.0
+
+        for comp_idx in range(num_components):
+            prefactor = spec.prescribed_mole_fraction_coefficients[
+                fixed_molefrac_cond_idx, comp_idx
+            ]
+            if prefactor == 0.0:
+                continue
+
+            x_target = state.mole_fractions[comp_idx]
+            K_second_known = 0.0
+            Z_second_known = 0.0
+
+            for idx in range(len(state.compsets)):
+                csst = state.cs_states[idx]
+                num_phase_dof = csst.delta_y.shape[0]
+
+                # phase_K_prime_j, phase_K_prime_k: how phase composition changes with x_j, x_k
+                phase_K_prime_j = 0.0
+                phase_K_prime_k = 0.0
+                phase_K_second_known = 0.0
+                phase_Z_prime_j = 0.0
+                phase_Z_prime_k = 0.0
+                phase_Z_second_known = 0.0
+
+                for b in range(num_phase_dof):
+                    phase_K_prime_j += csst.mass_jac[comp_idx, num_statevars + b] * delta_Y_j[idx][b]
+                    phase_K_prime_k += csst.mass_jac[comp_idx, num_statevars + b] * delta_Y_k[idx][b]
+                    phase_K_second_known += csst.mass_jac[comp_idx, num_statevars + b] * known_delta2_Y[idx][b]
+
+                for k_comp in range(num_components):
+                    for b in range(num_phase_dof):
+                        phase_Z_prime_j += csst.mass_jac[k_comp, num_statevars + b] * delta_Y_j[idx][b]
+                        phase_Z_prime_k += csst.mass_jac[k_comp, num_statevars + b] * delta_Y_k[idx][b]
+                        phase_Z_second_known += csst.mass_jac[k_comp, num_statevars + b] * known_delta2_Y[idx][b]
+
+                # Cross terms: (δ¹NP_j × phase_K_prime_k + δ¹NP_k × phase_K_prime_j)
+                # instead of 2× for identical perturbations (T-T case)
+                K_second_known += (
+                    delta_NP_j[idx] * phase_K_prime_k
+                    + delta_NP_k[idx] * phase_K_prime_j
+                    + state.phase_amt[idx] * phase_K_second_known
+                )
+
+                Z_second_known += (
+                    delta_NP_j[idx] * phase_Z_prime_k
+                    + delta_NP_k[idx] * phase_Z_prime_j
+                    + state.phase_amt[idx] * phase_Z_second_known
+                )
+
+            # K_second_known = numerator (specific comp), Z_second_known = denominator (all comps).
+            # Formula: -(K_num'' - x × K_denom'') / N (T-T code labels are inverted).
+            rhs_val += -prefactor * (
+                (K_second_known - x_target * Z_second_known) / current_system_amount
+            )
+
+        equilibrium_soln[row_offset + fixed_molefrac_cond_idx] = rhs_val
+
+    # ── Step 6: Normalization row ───────────────────────────────────────────────
+    row_idx = row_offset + num_fixed_mole_fraction_conditions
+    rhs_val = 0.0
+
+    for idx in range(len(state.compsets)):
+        csst = state.cs_states[idx]
+        num_phase_dof = csst.delta_y.shape[0]
+
+        phase_K_prime_j = 0.0
+        phase_K_prime_k = 0.0
+        phase_K_second_known = 0.0
+
+        for comp_idx in range(num_components):
+            for b in range(num_phase_dof):
+                phase_K_prime_j += csst.mass_jac[comp_idx, num_statevars + b] * delta_Y_j[idx][b]
+                phase_K_prime_k += csst.mass_jac[comp_idx, num_statevars + b] * delta_Y_k[idx][b]
+                phase_K_second_known += csst.mass_jac[comp_idx, num_statevars + b] * known_delta2_Y[idx][b]
+
+        rhs_val -= (
+            delta_NP_j[idx] * phase_K_prime_k
+            + delta_NP_k[idx] * phase_K_prime_j
+            + state.phase_amt[idx] * phase_K_second_known
+        )
+
+    equilibrium_soln[row_idx] = rhs_val
+
+    # ── Step 7: Solve ──────────────────────────────────────────────────────────
+    lstsq_check_infeasible(equilibrium_matrix, equilibrium_soln, equilibrium_soln)
+
+    # ── Step 8: Unpack ─────────────────────────────────────────────────────────
+    for i in range(spec.free_chemical_potential_indices.shape[0]):
+        chempot_idx = spec.free_chemical_potential_indices[i]
+        delta2_mu[chempot_idx] = equilibrium_soln[i]
+
+    for i in range(state.free_stable_compset_indices.shape[0]):
+        cs_idx = state.free_stable_compset_indices[i]
+        delta2_NP[cs_idx] = equilibrium_soln[
+            spec.free_chemical_potential_indices.shape[0] + i
+        ]
+
+    for i in range(spec.free_statevar_indices.shape[0]):
+        statevar_idx = spec.free_statevar_indices[i]
+        delta2_sv[statevar_idx] = equilibrium_soln[
+            spec.free_chemical_potential_indices.shape[0]
+            + state.free_stable_compset_indices.shape[0]
+            + i
+        ]
+
+    return np.asarray(delta2_mu), np.asarray(delta2_sv), np.asarray(delta2_NP)
+
+
 cpdef fixed_component_differential(SystemSpecification spec, SystemState state, int target_component_index):
     # Based on Sundman et al 2015, Eq. 74, with some modifications
     cdef double[::1,:] equilibrium_matrix  # Fortran ordering required by call into lapack
